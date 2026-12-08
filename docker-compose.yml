@@ -1,0 +1,53 @@
+version: "3.8"
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: hookline-postgres
+    environment:
+      POSTGRES_DB: hookline
+      POSTGRES_USER: hookline
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-secret}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U hookline -d hookline" ]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: hookline-api
+    environment:
+      DATABASE_URL: postgresql+asyncpg://hookline:${POSTGRES_PASSWORD:-secret}@postgres:5432/hookline
+      API_KEY_SALT: ${API_KEY_SALT:-dev-salt-change-me}
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./api:/app
+
+  worker:
+    build:
+      context: ./worker
+      dockerfile: Dockerfile
+    container_name: hookline-worker
+    environment:
+      DATABASE_URL: postgresql://hookline:${POSTGRES_PASSWORD:-secret}@postgres:5432/hookline
+      WORKER_POLL_INTERVAL_MS: 2000
+      WORKER_BATCH_SIZE: 10
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./worker:/app
+
+volumes:
+  postgres_data:
