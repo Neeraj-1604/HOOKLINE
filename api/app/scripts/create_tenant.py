@@ -1,0 +1,252 @@
+import asyncio
+import sys
+from app.db import SessionLocal, engine
+from app.models import Tenant, ApiKey
+from app.services.api_keys import generate_api_key
+
+async def create_tenant(name:str)->None:
+    raw_key, key_prefix, key_hash = generate_api_key()
+    async with SessionLocal() as db:
+        tenant =Tenant(name=name)
+        db.add(tenant)
+        await db.flush()
+
+        api_key=ApiKey(
+            tenant_id=tenant.id,
+            name="Default Key",
+            key_prefix=key_prefix,
+            key_hash=key_hash
+        )
+        db.add(api_key)
+        await db.commit()
+
+    await engine.dispose()
+    print("Tenant",name)
+    print("API Key (shown only once):", raw_key)
+
+
+if __name__ == "__main__":
+    asyncio.run(create_tenant(sys.argv[1]))
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
