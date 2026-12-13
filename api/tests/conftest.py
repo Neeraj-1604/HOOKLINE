@@ -30,13 +30,21 @@ async def client():
     app.dependency_overrides.clear()
 
 
-@pytest.fixture
-async def shopco(client):
+async def create_tenant(name: str) -> dict:
     raw_key, key_prefix, key_hash = generate_api_key()
     async with TestSession() as db:
-        tenant = Tenant(name="ShopCo")
+        tenant = Tenant(name=name)
         db.add(tenant)
         await db.flush()
         db.add(ApiKey(tenant_id=tenant.id, name="test", key_prefix=key_prefix, key_hash=key_hash))
         await db.commit()
-    return {"Authorization": f"Bearer {raw_key}"}  
+    return {"Authorization": f"Bearer {raw_key}"}
+
+
+@pytest.fixture
+async def shopco(client):
+    return await create_tenant("ShopCo")
+
+@pytest.fixture
+async def bookco(client):
+    return await create_tenant("BookCo")
