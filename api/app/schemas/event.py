@@ -8,7 +8,7 @@ class EventCreate(BaseModel):
 
 
 class EventOut(BaseModel):
-    model_config=ConfigDict(from_attributes=False)
+    model_config=ConfigDict(from_attributes=True)
     id: uuid.UUID
     type: str
     created_at: datetime
