@@ -46,6 +46,7 @@ services:
         condition: service_healthy
     volumes:
       - ./worker:/app
+    command: node --watch src/index.js
 
 volumes:
   postgres_data:
