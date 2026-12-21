@@ -1,5 +1,6 @@
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy import select
+from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db import get_db
@@ -13,12 +14,34 @@ router = APIRouter(prefix="/events", tags=["events"])
 @router.post("", response_model=EventOut, status_code=status.HTTP_202_ACCEPTED)
 async def create_event(
     data: EventCreate,
+    idempotency_key: str | None = Header(default=None, min_length=1, max_length=255),
     tenant: Tenant = Depends(get_current_tenant),
     db: AsyncSession = Depends(get_db),
 ):
-    event = Event(tenant_id=tenant.id, type=data.type, payload=data.payload)
-    db.add(event)
-    await db.flush()
+    result = await db.execute(
+        insert(Event)
+        .values(
+            tenant_id=tenant.id,
+            type=data.type,
+            payload=data.payload,
+            idempotency_key=idempotency_key,
+        )
+        .on_conflict_do_nothing(index_elements=["tenant_id", "idempotency_key"])
+        .returning(Event)
+    )
+    event = result.scalar_one_or_none()
+
+    if event is None:
+        result = await db.execute(
+            select(Event).where(
+                Event.tenant_id == tenant.id,
+                Event.idempotency_key == idempotency_key,
+            )
+        )
+        original = result.scalar_one()
+        if original.type != data.type or original.payload != data.payload:
+            raise HTTPException(status_code=422, detail="Idempotency-Key was already used for a different event")
+        return original
 
     result = await db.execute(
         select(Endpoint).where(
