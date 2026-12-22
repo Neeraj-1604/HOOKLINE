@@ -22,6 +22,7 @@ class EndpointOut(BaseModel):
     url: str
     event_types: list[str]
     active: bool
+    circuit_state: str
     created_at: datetime
 
 

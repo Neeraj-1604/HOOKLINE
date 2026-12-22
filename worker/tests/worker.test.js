@@ -317,3 +317,60 @@ test("lost acknowledgement retries with same event ID and idempotent receiver re
     demoReceiver.close();
   }
 });
+
+test("circuit breaker opens after 5 consecutive failures and skips pending deliveries", async () => {
+  await createDeliveries(6);
+  replyStatus = 500;
+
+  // Send 5 failures sequentially so the breaker trips on the 5th.
+  for (let i = 0; i < 5; i++) {
+    await processBatch(1);
+  }
+
+  const ep = await pool.query(
+    "SELECT circuit_state, consecutive_failures, circuit_open_until > now() AS cooling_down FROM endpoints"
+  );
+  assert.deepEqual(ep.rows, [
+    { circuit_state: "open", consecutive_failures: 5, cooling_down: true },
+  ]);
+
+  // The 6th delivery stays untouched while the circuit is open.
+  const handled = await processBatch(10);
+  assert.equal(handled, 0);
+  assert.equal(receivedIds.length, 5);
+});
+
+test("half_open sends one probe: failed probe re-opens, successful probe closes circuit", async () => {
+  await createDeliveries(2);
+  await pool.query(
+    `UPDATE endpoints
+     SET circuit_state = 'open',
+         consecutive_failures = 5,
+         circuit_open_until = now() - interval '1 second'`
+  );
+
+  // 1) Cooldown expired -> only 1 probe is sent; it fails, so the breaker re-opens.
+  replyStatus = 500;
+  const firstHandled = await processBatch(10);
+  assert.equal(firstHandled, 1);
+
+  let ep = await pool.query(
+    "SELECT circuit_state, circuit_open_until > now() AS cooling_down FROM endpoints"
+  );
+  assert.deepEqual(ep.rows, [{ circuit_state: "open", cooling_down: true }]);
+
+  // 2) Cooldown expires again -> 1 probe succeeds, closing the circuit so remaining rows deliver.
+  await pool.query("UPDATE endpoints SET circuit_open_until = now() - interval '1 second'");
+  await pool.query("UPDATE deliveries SET next_attempt_at = now()");
+  replyStatus = 200;
+
+  await processBatch(10); // sends 1 probe, closes circuit
+  ep = await pool.query(
+    "SELECT circuit_state, consecutive_failures, circuit_open_until IS NULL AS cleared FROM endpoints"
+  );
+  assert.deepEqual(ep.rows, [{ circuit_state: "closed", consecutive_failures: 0, cleared: true }]);
+
+  await processBatch(10); // delivers the remaining row normally
+  const delivered = await pool.query("SELECT COUNT(*)::int AS count FROM deliveries WHERE status = 'delivered'");
+  assert.equal(delivered.rows[0].count, 2);
+});

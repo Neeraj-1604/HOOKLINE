@@ -3,6 +3,8 @@ import { signWebhook } from "./sign.js";
 
 const TIMEOUT_MS = 10_000;
 export const DEFAULT_MAX_ATTEMPTS = 5;
+export const DEFAULT_CIRCUIT_FAILURE_THRESHOLD = 5;
+export const DEFAULT_CIRCUIT_COOLDOWN_MS = 60_000;
 
 export async function sendWebhook(delivery) {
   const startedAt = Date.now();
@@ -41,7 +43,16 @@ export async function sendWebhook(delivery) {
   return { status, error, durationMs: Date.now() - startedAt };
 }
 
-export async function saveResult(client, delivery, result, maxAttempts = DEFAULT_MAX_ATTEMPTS) {
+export async function saveResult(
+  client,
+  delivery,
+  result,
+  {
+    maxAttempts = DEFAULT_MAX_ATTEMPTS,
+    failureThreshold = DEFAULT_CIRCUIT_FAILURE_THRESHOLD,
+    cooldownMs = DEFAULT_CIRCUIT_COOLDOWN_MS,
+  } = {}
+) {
   const attemptNumber = delivery.attempts_count + 1;
 
   await client.query(
@@ -51,15 +62,16 @@ export async function saveResult(client, delivery, result, maxAttempts = DEFAULT
     [delivery.id, attemptNumber, result.status, result.error, result.durationMs]
   );
 
+  let updated;
   if (result.error === null) {
-    await client.query(
+    updated = await client.query(
       `UPDATE deliveries
        SET status = 'delivered', attempts_count = $2, locked_until = NULL
        WHERE id = $1 AND status = 'pending' AND locked_until = $3::timestamptz`,
       [delivery.id, attemptNumber, delivery.locked_until]
     );
   } else if (attemptNumber >= maxAttempts) {
-    await client.query(
+    updated = await client.query(
       `UPDATE deliveries
        SET status = 'dead', attempts_count = $2, locked_until = NULL
        WHERE id = $1 AND status = 'pending' AND locked_until = $3::timestamptz`,
@@ -67,13 +79,46 @@ export async function saveResult(client, delivery, result, maxAttempts = DEFAULT
     );
   } else {
     const delayMs = computeBackoffMs(attemptNumber);
-    await client.query(
+    updated = await client.query(
       `UPDATE deliveries
        SET attempts_count = $2,
            next_attempt_at = now() + ($3::int * interval '1 millisecond'),
            locked_until = NULL
        WHERE id = $1 AND status = 'pending' AND locked_until = $4::timestamptz`,
       [delivery.id, attemptNumber, delayMs, delivery.locked_until]
+    );
+  }
+
+  // Only update the endpoint circuit breaker if this worker still owned the lease.
+  if (updated.rowCount === 0) return;
+
+  if (result.error === null) {
+    await client.query(
+      `UPDATE endpoints
+       SET circuit_state = 'closed',
+           consecutive_failures = 0,
+           circuit_open_until = NULL
+       WHERE id = $1`,
+      [delivery.endpoint_id]
+    );
+  } else {
+    await client.query(
+      `UPDATE endpoints
+       SET consecutive_failures = consecutive_failures + 1,
+           circuit_state = CASE
+             WHEN circuit_state = 'half_open'
+                  OR consecutive_failures + 1 >= $2::int
+             THEN 'open'
+             ELSE 'closed'
+           END,
+           circuit_open_until = CASE
+             WHEN circuit_state = 'half_open'
+                  OR consecutive_failures + 1 >= $2::int
+             THEN now() + ($3::int * interval '1 millisecond')
+             ELSE NULL
+           END
+       WHERE id = $1`,
+      [delivery.endpoint_id, failureThreshold, cooldownMs]
     );
   }
 }
