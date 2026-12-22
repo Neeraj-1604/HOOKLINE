@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { after, before, beforeEach, test } from "node:test";
 
+import { computeBackoffMs } from "../src/backoff.js";
 import { processBatch } from "../src/batch.js";
 import { claimDeliveries } from "../src/claim.js";
 import { pool } from "../src/db.js";
@@ -143,4 +144,32 @@ test("stale worker cannot overwrite a row reclaimed by another worker", async ()
     [fresh.id]
   );
   assert.deepEqual(rows, [{ status: "pending", attempts_count: 0, locked_until: fresh.locked_until }]);
+});
+
+test("computeBackoffMs doubles up to the cap and applies equal jitter", () => {
+  const opts = { baseDelayMs: 5_000, maxDelayMs: 20_000 };
+
+  assert.equal(computeBackoffMs(1, { ...opts, random: () => 0 }), 2_500);
+  assert.equal(computeBackoffMs(2, { ...opts, random: () => 0 }), 5_000);
+  assert.equal(computeBackoffMs(3, { ...opts, random: () => 0 }), 10_000);
+  assert.equal(computeBackoffMs(4, { ...opts, random: () => 0 }), 10_000); // capped at 20s
+  assert.equal(computeBackoffMs(1, { ...opts, random: () => 0.5 }), 3_750);
+  assert.equal(computeBackoffMs(1000, { ...opts, random: () => 0.9999 }), 19_999);
+});
+
+test("moves a delivery to dead after max attempts and stops retrying it", async () => {
+  await createDeliveries(1);
+  await pool.query("UPDATE deliveries SET attempts_count = 4");
+  replyStatus = 500;
+
+  await processBatch(10);
+  await processBatch(10); // dead rows are never claimed again
+
+  assert.equal(receivedIds.length, 1);
+  const { rows } = await pool.query(
+    "SELECT status, attempts_count, locked_until IS NULL AS unlocked FROM deliveries"
+  );
+  assert.deepEqual(rows, [{ status: "dead", attempts_count: 5, unlocked: true }]);
+  const attempt = await pool.query("SELECT attempt_number, response_status, error FROM delivery_attempts");
+  assert.deepEqual(attempt.rows, [{ attempt_number: 5, response_status: 500, error: "HTTP 500" }]);
 });

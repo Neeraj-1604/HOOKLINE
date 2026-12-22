@@ -1,4 +1,7 @@
+import { computeBackoffMs } from "./backoff.js";
+
 const TIMEOUT_MS = 10_000;
+export const DEFAULT_MAX_ATTEMPTS = 5;
 
 export async function sendWebhook(delivery) {
   const startedAt = Date.now();
@@ -28,7 +31,7 @@ export async function sendWebhook(delivery) {
   return { status, error, durationMs: Date.now() - startedAt };
 }
 
-export async function saveResult(client, delivery, result) {
+export async function saveResult(client, delivery, result, maxAttempts = DEFAULT_MAX_ATTEMPTS) {
   const attemptNumber = delivery.attempts_count + 1;
 
   await client.query(
@@ -45,15 +48,22 @@ export async function saveResult(client, delivery, result) {
        WHERE id = $1 AND status = 'pending' AND locked_until = $3::timestamptz`,
       [delivery.id, attemptNumber, delivery.locked_until]
     );
+  } else if (attemptNumber >= maxAttempts) {
+    await client.query(
+      `UPDATE deliveries
+       SET status = 'dead', attempts_count = $2, locked_until = NULL
+       WHERE id = $1 AND status = 'pending' AND locked_until = $3::timestamptz`,
+      [delivery.id, attemptNumber, delivery.locked_until]
+    );
   } else {
-    // Fixed delay for now. Next parts add backoff and dead-lettering.
+    const delayMs = computeBackoffMs(attemptNumber);
     await client.query(
       `UPDATE deliveries
        SET attempts_count = $2,
-           next_attempt_at = now() + interval '30 seconds',
+           next_attempt_at = now() + ($3::int * interval '1 millisecond'),
            locked_until = NULL
-       WHERE id = $1 AND status = 'pending' AND locked_until = $3::timestamptz`,
-      [delivery.id, attemptNumber, delivery.locked_until]
+       WHERE id = $1 AND status = 'pending' AND locked_until = $4::timestamptz`,
+      [delivery.id, attemptNumber, delayMs, delivery.locked_until]
     );
   }
 }
