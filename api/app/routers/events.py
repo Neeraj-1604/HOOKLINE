@@ -7,11 +7,17 @@ from app.db import get_db
 from app.dependencies import get_current_tenant
 from app.models import Delivery, Endpoint, Event, Tenant
 from app.schemas.event import EventCreate, EventOut
+from app.services.rate_limit import enforce_event_rate_limit
 
 router = APIRouter(prefix="/events", tags=["events"])
 
 
-@router.post("", response_model=EventOut, status_code=status.HTTP_202_ACCEPTED)
+@router.post(
+    "",
+    response_model=EventOut,
+    status_code=status.HTTP_202_ACCEPTED,
+    dependencies=[Depends(enforce_event_rate_limit)],
+)
 async def create_event(
     data: EventCreate,
     idempotency_key: str | None = Header(default=None, min_length=1, max_length=255),
