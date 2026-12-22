@@ -40,16 +40,20 @@ export async function saveResult(client, delivery, result) {
 
   if (result.error === null) {
     await client.query(
-      "UPDATE deliveries SET status = 'delivered', attempts_count = $2 WHERE id = $1",
-      [delivery.id, attemptNumber]
+      `UPDATE deliveries
+       SET status = 'delivered', attempts_count = $2, locked_until = NULL
+       WHERE id = $1 AND status = 'pending' AND locked_until = $3::timestamptz`,
+      [delivery.id, attemptNumber, delivery.locked_until]
     );
   } else {
-    // Fixed delay for now. Phase 4 adds backoff and a maximum number of attempts.
+    // Fixed delay for now. Next parts add backoff and dead-lettering.
     await client.query(
       `UPDATE deliveries
-       SET attempts_count = $2, next_attempt_at = now() + interval '30 seconds'
-       WHERE id = $1`,
-      [delivery.id, attemptNumber]
+       SET attempts_count = $2,
+           next_attempt_at = now() + interval '30 seconds',
+           locked_until = NULL
+       WHERE id = $1 AND status = 'pending' AND locked_until = $3::timestamptz`,
+      [delivery.id, attemptNumber, delivery.locked_until]
     );
   }
 }

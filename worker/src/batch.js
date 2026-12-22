@@ -1,22 +1,35 @@
-import { claimDeliveries } from "./claim.js";
+import { claimDeliveries, DEFAULT_LEASE_MS } from "./claim.js";
 import { pool } from "./db.js";
 import { saveResult, sendWebhook } from "./deliver.js";
 
-// Claim, send and save one batch. Returns how many deliveries were handled.
-export async function processBatch(limit) {
+async function withTransaction(fn) {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
-    const deliveries = await claimDeliveries(client, limit);
-    const results = await Promise.all(deliveries.map(sendWebhook));
-    for (const [i, delivery] of deliveries.entries()) {
-      await saveResult(client, delivery, results[i]);
-    }
+    const result = await fn(client);
     await client.query("COMMIT");
     client.release();
-    return deliveries.length;
+    return result;
   } catch (error) {
     client.release(error); // closes the connection, so Postgres rolls back
     throw error;
   }
+}
+
+// Claim in a short tx, send HTTP with no DB connection held, then save in a short tx.
+export async function processBatch(limit, leaseMs = DEFAULT_LEASE_MS) {
+  const deliveries = await withTransaction((client) =>
+    claimDeliveries(client, limit, leaseMs)
+  );
+  if (deliveries.length === 0) return 0;
+
+  const results = await Promise.all(deliveries.map(sendWebhook));
+
+  await withTransaction(async (client) => {
+    for (const [i, delivery] of deliveries.entries()) {
+      await saveResult(client, delivery, results[i]);
+    }
+  });
+
+  return deliveries.length;
 }

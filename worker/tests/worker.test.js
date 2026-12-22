@@ -7,6 +7,7 @@ import { after, before, beforeEach, test } from "node:test";
 import { processBatch } from "../src/batch.js";
 import { claimDeliveries } from "../src/claim.js";
 import { pool } from "../src/db.js";
+import { saveResult } from "../src/deliver.js";
 
 let receiver; // a fake customer server
 let receivedIds; // event ids it has received
@@ -93,4 +94,53 @@ test("a failed delivery stays pending and is tried later", async () => {
   assert.deepEqual(delivery.rows, [{ status: "pending", attempts_count: 1, later: true }]);
   const attempt = await pool.query("SELECT response_status, error FROM delivery_attempts");
   assert.deepEqual(attempt.rows, [{ response_status: 500, error: "HTTP 500" }]);
+});
+
+test("skips rows with an active lease and recovers rows with an expired lease", async () => {
+  await createDeliveries(2);
+  const { rows } = await pool.query("SELECT id FROM deliveries ORDER BY id");
+  const [activeId, expiredId] = rows.map((row) => row.id);
+
+  await pool.query("UPDATE deliveries SET locked_until = now() + interval '30 seconds' WHERE id = $1", [activeId]);
+  await pool.query("UPDATE deliveries SET locked_until = now() - interval '1 second' WHERE id = $1", [expiredId]);
+
+  const handled = await processBatch(10);
+
+  assert.equal(handled, 1);
+  assert.equal(receivedIds.length, 1);
+
+  const after = await pool.query(
+    "SELECT id, status, locked_until IS NULL AS unlocked FROM deliveries ORDER BY id"
+  );
+  assert.deepEqual(after.rows, [
+    { id: activeId, status: "pending", unlocked: false },
+    { id: expiredId, status: "delivered", unlocked: true },
+  ]);
+});
+
+test("stale worker cannot overwrite a row reclaimed by another worker", async () => {
+  await createDeliveries(1);
+
+  const clientA = await pool.connect();
+  const [stale] = await claimDeliveries(clientA, 1, 1); // 1ms lease
+  clientA.release();
+
+  await new Promise((resolve) => setTimeout(resolve, 20)); // let lease expire
+
+  const clientB = await pool.connect();
+  const [fresh] = await claimDeliveries(clientB, 1, 30_000);
+  clientB.release();
+
+  assert.equal(stale.id, fresh.id);
+  assert.notEqual(stale.locked_until, fresh.locked_until);
+
+  const client = await pool.connect();
+  await saveResult(client, stale, { status: 500, error: "HTTP 500", durationMs: 50 });
+  client.release();
+
+  const { rows } = await pool.query(
+    "SELECT status, attempts_count, locked_until::text AS locked_until FROM deliveries WHERE id = $1",
+    [fresh.id]
+  );
+  assert.deepEqual(rows, [{ status: "pending", attempts_count: 0, locked_until: fresh.locked_until }]);
 });
