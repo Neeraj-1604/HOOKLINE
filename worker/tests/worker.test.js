@@ -1,6 +1,7 @@
 import "./setup.js";
 
 import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { after, before, beforeEach, test } from "node:test";
 
@@ -205,4 +206,114 @@ test("sends signed webhook headers matching the exact raw body", async () => {
   assert.ok(signature.startsWith("v1="));
   assert.equal(verifyWebhook("secret", timestamp, rawBody, signature), true);
   assert.equal(verifyWebhook("secret", timestamp, rawBody + " ", signature), false);
+});
+
+test("worker shuts down cleanly on SIGTERM without waiting for the full poll interval", async () => {
+  const child = spawn(process.execPath, ["src/index.js"], {
+    env: { ...process.env, WORKER_POLL_INTERVAL_MS: "60000" },
+  });
+
+  let output = "";
+  child.stdout.on("data", (chunk) => {
+    output += chunk.toString();
+  });
+
+  await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error("Worker did not start in time")), 5_000);
+    child.stdout.on("data", () => {
+      if (output.includes("Worker started:")) {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+    child.once("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+  });
+
+  // Give the worker a moment to enter sleep(), then ask it to shut down.
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  const startedShutdownAt = Date.now();
+  child.kill("SIGTERM");
+
+  const [code] = await new Promise((resolve) => child.once("close", (...args) => resolve(args)));
+  const elapsedMs = Date.now() - startedShutdownAt;
+
+  assert.equal(code, 0);
+  assert.ok(elapsedMs < 5_000, `Expected quick shutdown, took ${elapsedMs}ms`);
+  assert.ok(output.includes("Worker shut down cleanly"));
+});
+
+test("lost acknowledgement retries with same event ID and idempotent receiver records one effect", async () => {
+  const processedEventIds = new Set();
+  const seenEventIds = [];
+  let sideEffectsCount = 0;
+
+  const demoReceiver = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const eventId = req.headers["x-hookline-event-id"];
+    assert.equal(eventId, JSON.parse(body).id);
+    seenEventIds.push(eventId);
+
+    const isFirstTime = !processedEventIds.has(eventId);
+    if (isFirstTime) {
+      processedEventIds.add(eventId);
+      sideEffectsCount += 1;
+      // Simulate losing the response after the receiver already applied the effect.
+      req.socket.destroy();
+      return;
+    }
+
+    res.writeHead(200).end();
+  });
+  await new Promise((resolve) => demoReceiver.listen(0, resolve));
+
+  try {
+    const url = `http://localhost:${demoReceiver.address().port}`;
+    await pool.query(
+      `WITH t AS (INSERT INTO tenants (name) VALUES ('ShopCo') RETURNING id),
+       ep AS (INSERT INTO endpoints (tenant_id, url, secret, event_types)
+              SELECT id, $1, 'secret', '{order.paid}' FROM t RETURNING id),
+       ev AS (INSERT INTO events (tenant_id, type, payload)
+              SELECT id, 'order.paid', '{"order_id": 99}' FROM t RETURNING id)
+       INSERT INTO deliveries (event_id, endpoint_id) SELECT ev.id, ep.id FROM ev, ep`,
+      [url]
+    );
+
+    // Attempt 1: receiver applies the effect, then drops connection before replying.
+    await processBatch(10);
+    assert.equal(sideEffectsCount, 1);
+
+    // Fast-forward backoff timer so the retry runs immediately in this test.
+    await pool.query("UPDATE deliveries SET next_attempt_at = now()");
+
+    // Attempt 2: worker retries with the same event ID; receiver deduplicates and acks 200.
+    await processBatch(10);
+
+    assert.equal(seenEventIds.length, 2);
+    assert.equal(seenEventIds[0], seenEventIds[1]);
+    assert.equal(sideEffectsCount, 1);
+
+    const delivery = await pool.query(
+      "SELECT status, attempts_count, locked_until IS NULL AS unlocked FROM deliveries"
+    );
+    assert.deepEqual(delivery.rows, [{ status: "delivered", attempts_count: 2, unlocked: true }]);
+
+    const attempts = await pool.query(
+      "SELECT attempt_number, response_status, error FROM delivery_attempts ORDER BY attempt_number"
+    );
+    assert.equal(attempts.rows.length, 2);
+    assert.equal(attempts.rows[0].attempt_number, 1);
+    assert.equal(attempts.rows[0].response_status, null);
+    assert.ok(attempts.rows[0].error);
+    assert.deepEqual(attempts.rows[1], {
+      attempt_number: 2,
+      response_status: 200,
+      error: null,
+    });
+  } finally {
+    demoReceiver.close();
+  }
 });

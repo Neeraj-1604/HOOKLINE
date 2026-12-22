@@ -30,6 +30,15 @@ Short notes after each phase covering what was built, the core concept, and key 
   3. **`if (handled < batchSize)` before sleeping:** A full batch means there are probably more queued rows waiting, so the worker grabs the next batch immediately instead of idling for 2 seconds.
 - **Known limitation carried into Phase 4:** `batch.js` currently holds the Postgres transaction and row locks open while awaiting outbound HTTP calls, uses a fixed 30s retry delay with no max attempts/dead-letter, does not fetch `ep.secret` or sign webhooks with HMAC yet, and has no graceful shutdown.
 
+## Phase 4 — Reliability
+- **What we built:**
+  - **4.1 Lease & crash recovery:** Added nullable `locked_until` (`TIMESTAMPTZ`) to `deliveries` + Alembic migration `a4f9c2e1b701`. Rewrote `claim.js` to stamp a 30s lease with `FOR UPDATE OF d SKIP LOCKED` and return `locked_until::text` (avoiding JS `Date` microsecond truncation). Split `batch.js` into two short DB transactions (claim → HTTP calls with no DB connection held → save) and guarded `saveResult` with `status = 'pending' AND locked_until = $...::timestamptz`.
+  - **4.2 Backoff & dead-letter:** Added `worker/src/backoff.js` using exponential backoff with equal jitter (`5s` base, `5m` cap, returns `[cap / 2, cap)`). Updated `deliver.js` to move deliveries to `'dead'` after 5 failed attempts.
+  - **4.3 HMAC-SHA256 signing:** Added `worker/src/sign.js` (`signWebhook` + `verifyWebhook` with `timingSafeEqual`), fetched `ep.secret` in `claim.js`, built `rawBody` once in `deliver.js`, and sent `X-Hookline-Event-Id`, `X-Hookline-Timestamp`, and `X-Hookline-Signature: v1=<hex>`.
+  - **4.4 Graceful shutdown:** Updated `worker/src/index.js` to handle `SIGTERM`/`SIGINT` with an `AbortController` that wakes up `sleep()` immediately, finishes the current in-flight batch, calls `pool.end()`, and exits cleanly.
+  - **4.5 Scenario (b) proof test:** Added tests in `worker/tests/worker.test.js` proving quick `SIGTERM` shutdown and the core at-least-once guarantee (lost TCP ack after the receiver already applied the effect → retry with the same `event_id` → idempotent receiver records only 1 effect).
+- **Known trade-offs:** `attempts_count` increments in `saveResult` (so hard `kill -9` crashes before saving won't count toward max attempts), and all non-`2xx` responses retry up to 5 times (including `4xx` codes like `404`/`410`).
+
 *Personal notes to add:*
 - What felt confusing at first?
 - Anything I want to double-check in an interview?
