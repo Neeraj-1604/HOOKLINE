@@ -39,6 +39,13 @@ Short notes after each phase covering what was built, the core concept, and key 
   - **4.5 Scenario (b) proof test:** Added tests in `worker/tests/worker.test.js` proving quick `SIGTERM` shutdown and the core at-least-once guarantee (lost TCP ack after the receiver already applied the effect → retry with the same `event_id` → idempotent receiver records only 1 effect).
 - **Known trade-offs:** `attempts_count` increments in `saveResult` (so hard `kill -9` crashes before saving won't count toward max attempts), and all non-`2xx` responses retry up to 5 times (including `4xx` codes like `404`/`410`).
 
+## Phase 5 — Circuit Breaker, Rate Limiting & Replay
+- **What we built:**
+  - **5.1 Circuit breaker per endpoint:** Added `circuit_state` (`closed` / `open` / `half_open`), `consecutive_failures`, and `circuit_open_until` on `endpoints` (Alembic migration `b8d4f0a2c913`). Updated `claim.js` to only batch-claim `'closed'` endpoints and allow at most 1 atomic `'half_open'` probe after the 60s cooldown (or expired 30s probe lease). Updated `deliver.js` to trip `'open'` after 5 consecutive failures only when the worker still owned the lease (`updated.rowCount > 0`). Exposed `circuit_state` in `EndpointOut`.
+  - **5.2 Per-tenant rate limiting:** Added `rate_limit_buckets` table (Alembic migration `c3e7a19d4b52`) and `enforce_event_rate_limit` dependency on `POST /events` (`60/min` default). Uses an atomic Postgres fixed-window upsert committed immediately (so `422` conflicts still consume quota) and returns `429` with `Retry-After`, `X-RateLimit-Limit`, and `X-RateLimit-Remaining`.
+  - **5.3 Delivery log & replay:** Added tenant-scoped `GET /deliveries` (optional `status` and `endpoint_id` filters), `GET /deliveries/{delivery_id}` (with chronological `attempts`), and `POST /deliveries/{delivery_id}/replay` (`202`, uses `FOR UPDATE OF deliveries`, returns `409` if already `'pending'`, resets `status = 'pending'`, `attempts_count = 0`, `next_attempt_at = now()`, `locked_until = NULL` while preserving `delivery_attempts` history).
+- **Known trade-offs:** Fixed 1-minute rate-limit windows allow boundary bursts and accumulate old bucket rows unless pruned (or moved to Redis with `TTL`). Replay intentionally does not force-close an `'open'` circuit breaker so a still-broken endpoint still probes safely first.
+
 *Personal notes to add:*
 - What felt confusing at first?
 - Anything I want to double-check in an interview?

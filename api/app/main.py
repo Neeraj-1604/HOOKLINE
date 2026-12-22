@@ -5,11 +5,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.db import get_db
 from app.dependencies import get_current_tenant
 from app.models import Tenant
-from app.routers import endpoints, events
+from app.routers import deliveries, endpoints, events
 
 app = FastAPI(title="Hookline API")
 app.include_router(endpoints.router)
 app.include_router(events.router)
+app.include_router(deliveries.router)
 
 
 @app.get("/health")
