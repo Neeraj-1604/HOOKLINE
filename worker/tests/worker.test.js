@@ -9,9 +9,11 @@ import { processBatch } from "../src/batch.js";
 import { claimDeliveries } from "../src/claim.js";
 import { pool } from "../src/db.js";
 import { saveResult } from "../src/deliver.js";
+import { signWebhook, verifyWebhook } from "../src/sign.js";
 
 let receiver; // a fake customer server
 let receivedIds; // event ids it has received
+let receivedRequests; // full headers + raw body for signature checks
 let replyStatus; // what it answers with
 
 before(async () => {
@@ -19,6 +21,7 @@ before(async () => {
     let body = "";
     for await (const chunk of req) body += chunk;
     receivedIds.push(JSON.parse(body).id);
+    receivedRequests.push({ headers: req.headers, rawBody: body });
     res.writeHead(replyStatus).end();
   });
   await new Promise((resolve) => receiver.listen(0, resolve));
@@ -26,6 +29,7 @@ before(async () => {
 
 beforeEach(async () => {
   receivedIds = [];
+  receivedRequests = [];
   replyStatus = 200;
   await pool.query("TRUNCATE tenants CASCADE");
 });
@@ -172,4 +176,33 @@ test("moves a delivery to dead after max attempts and stops retrying it", async 
   assert.deepEqual(rows, [{ status: "dead", attempts_count: 5, unlocked: true }]);
   const attempt = await pool.query("SELECT attempt_number, response_status, error FROM delivery_attempts");
   assert.deepEqual(attempt.rows, [{ attempt_number: 5, response_status: 500, error: "HTTP 500" }]);
+});
+
+test("signWebhook and verifyWebhook detect tampering and wrong secrets", () => {
+  const sig = signWebhook("whsec_test", "1700000000", '{"order_id":42}');
+
+  assert.ok(sig.startsWith("v1="));
+  assert.equal(verifyWebhook("whsec_test", "1700000000", '{"order_id":42}', sig), true);
+  assert.equal(verifyWebhook("whsec_test", "1700000000", '{"order_id":99}', sig), false);
+  assert.equal(verifyWebhook("whsec_test", "1700000001", '{"order_id":42}', sig), false);
+  assert.equal(verifyWebhook("whsec_wrong", "1700000000", '{"order_id":42}', sig), false);
+  assert.equal(verifyWebhook("whsec_test", "1700000000", '{"order_id":42}', "bad"), false);
+});
+
+test("sends signed webhook headers matching the exact raw body", async () => {
+  await createDeliveries(1);
+
+  await processBatch(10);
+
+  assert.equal(receivedRequests.length, 1);
+  const { headers, rawBody } = receivedRequests[0];
+  const eventId = headers["x-hookline-event-id"];
+  const timestamp = headers["x-hookline-timestamp"];
+  const signature = headers["x-hookline-signature"];
+
+  assert.equal(eventId, JSON.parse(rawBody).id);
+  assert.ok(/^\d+$/.test(timestamp));
+  assert.ok(signature.startsWith("v1="));
+  assert.equal(verifyWebhook("secret", timestamp, rawBody, signature), true);
+  assert.equal(verifyWebhook("secret", timestamp, rawBody + " ", signature), false);
 });

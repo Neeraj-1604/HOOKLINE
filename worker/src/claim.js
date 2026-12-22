@@ -20,7 +20,7 @@ const CLAIM_SQL = `
     AND e.id = d.event_id
     AND ep.id = d.endpoint_id
   RETURNING d.id, d.attempts_count, d.locked_until::text AS locked_until,
-            ep.url, e.id AS event_id, e.type, e.payload, e.created_at
+            ep.url, ep.secret, e.id AS event_id, e.type, e.payload, e.created_at
 `;
 
 // Must run inside a short transaction: sets locked_until so the lease survives COMMIT.

@@ -1,4 +1,5 @@
 import { computeBackoffMs } from "./backoff.js";
+import { signWebhook } from "./sign.js";
 
 const TIMEOUT_MS = 10_000;
 export const DEFAULT_MAX_ATTEMPTS = 5;
@@ -9,15 +10,24 @@ export async function sendWebhook(delivery) {
   let error = null;
 
   try {
+    const rawBody = JSON.stringify({
+      id: delivery.event_id,
+      type: delivery.type,
+      created_at: delivery.created_at,
+      payload: delivery.payload,
+    });
+    const timestamp = String(Math.floor(Date.now() / 1000));
+    const signature = signWebhook(delivery.secret, timestamp, rawBody);
+
     const response = await fetch(delivery.url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        id: delivery.event_id,
-        type: delivery.type,
-        created_at: delivery.created_at,
-        payload: delivery.payload,
-      }),
+      headers: {
+        "Content-Type": "application/json",
+        "X-Hookline-Event-Id": delivery.event_id,
+        "X-Hookline-Timestamp": timestamp,
+        "X-Hookline-Signature": signature,
+      },
+      body: rawBody,
       redirect: "manual",
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
