@@ -46,6 +46,12 @@ Short notes after each phase covering what was built, the core concept, and key 
   - **5.3 Delivery log & replay:** Added tenant-scoped `GET /deliveries` (optional `status` and `endpoint_id` filters), `GET /deliveries/{delivery_id}` (with chronological `attempts`), and `POST /deliveries/{delivery_id}/replay` (`202`, uses `FOR UPDATE OF deliveries`, returns `409` if already `'pending'`, resets `status = 'pending'`, `attempts_count = 0`, `next_attempt_at = now()`, `locked_until = NULL` while preserving `delivery_attempts` history).
 - **Known trade-offs:** Fixed 1-minute rate-limit windows allow boundary bursts and accumulate old bucket rows unless pruned (or moved to Redis with `TTL`). Replay intentionally does not force-close an `'open'` circuit breaker so a still-broken endpoint still probes safely first.
 
+## Phase 6 — Proof (`k6`, Chaos Test, CI, Architecture & Docs)
+- **What we built:**
+  - **6.1 `k6` load tests:** Added `loadtest/ingest.js` and `loadtest/README.md` with `rate_limit` and `throughput` modes, and forwarded `EVENTS_RATE_LIMIT_PER_MINUTE` in `docker-compose.yml`.
+  - **6.2 Chaos test & CI:** Added `worker/tests/chaos.test.js` (`SIGKILL` mid-flight → verify stuck lease → fast-forward lease expiry → surviving worker recovers all 3 events with 1 effect per event), changed `worker/package.json` to `node --test --test-concurrency=1` (avoiding parallel `TRUNCATE` races), and added `.github/workflows/ci.yml` running Alembic migrations, `npm test` against real migrations, and `pytest`.
+  - **6.3 Architecture, ADRs & README:** Added `docs/architecture.md` (Mermaid system + sequence diagrams, data model, 3 reliability walls), ADRs `001-postgres-queue-over-redis-or-broker.md` and `002-at-least-once-delivery.md`, and updated `README.md` with API endpoints, quick start, load-test results template, and design trade-offs.
+
 *Personal notes to add:*
 - What felt confusing at first?
 - Anything I want to double-check in an interview?
