@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: hookline
+          POSTGRES_PASSWORD: secret
+          POSTGRES_DB: hookline
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U hookline -d hookline"
+          --health-interval=5s
+          --health-timeout=3s
+          --health-retries=10
+
+    env:
+      DATABASE_URL: postgresql+asyncpg://hookline:secret@127.0.0.1:5432/hookline
+      WORKER_DATABASE_URL: postgresql://hookline:secret@127.0.0.1:5432/hookline
+      API_KEY_SALT: ci-test-salt
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: api/requirements.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: worker/package-lock.json
+
+      - name: Install API dependencies
+        run: pip install -r api/requirements.txt
+
+      - name: Install worker dependencies
+        working-directory: worker
+        run: npm ci
+
+      - name: Create test database
+        run: |
+          python -c "
+          import asyncio, asyncpg
+          async def main():
+              conn = await asyncpg.connect('postgresql://hookline:secret@127.0.0.1:5432/hookline')
+              await conn.execute('CREATE DATABASE hookline_test')
+              await conn.close()
+          asyncio.run(main())
+          "
+
+      - name: Run Alembic migrations on hookline
+        working-directory: api
+        run: alembic upgrade head
+
+      - name: Run Alembic migrations on hookline_test
+        working-directory: api
+        env:
+          DATABASE_URL: postgresql+asyncpg://hookline:secret@127.0.0.1:5432/hookline_test
+        run: alembic upgrade head
+
+      - name: Run worker and chaos tests
+        working-directory: worker
+        env:
+          DATABASE_URL: ${{ env.WORKER_DATABASE_URL }}
+        run: npm test
+
+      - name: Run API tests
+        working-directory: api
+        run: pytest
