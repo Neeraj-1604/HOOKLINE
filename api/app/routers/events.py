@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends, Header, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import and_, literal, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -39,25 +39,29 @@ async def create_event(
 
     if event is None:
         result = await db.execute(
-            select(Event).where(
+            select(
+                Event,
+                and_(Event.type == data.type, Event.payload == data.payload),
+            ).where(
                 Event.tenant_id == tenant.id,
                 Event.idempotency_key == idempotency_key,
             )
         )
-        original = result.scalar_one()
-        if original.type != data.type or original.payload != data.payload:
+        original, matches_request = result.one()
+        if not matches_request:
             raise HTTPException(status_code=422, detail="Idempotency-Key was already used for a different event")
         return original
 
-    result = await db.execute(
-        select(Endpoint).where(
-            Endpoint.tenant_id == tenant.id,
-            Endpoint.active,
-            Endpoint.event_types.any(data.type),
+    await db.execute(
+        insert(Delivery).from_select(
+            [Delivery.event_id, Delivery.endpoint_id],
+            select(literal(event.id), Endpoint.id).where(
+                Endpoint.tenant_id == tenant.id,
+                Endpoint.active,
+                Endpoint.event_types.any(data.type),
+            ),
         )
     )
-    for endpoint in result.scalars().all():
-        db.add(Delivery(event_id=event.id, endpoint_id=endpoint.id))
 
     await db.commit()
     return event

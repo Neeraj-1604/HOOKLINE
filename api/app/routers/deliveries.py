@@ -13,6 +13,14 @@ from app.schemas.delivery import DeliveryDetailOut, DeliveryOut
 router = APIRouter(prefix="/deliveries", tags=["deliveries"])
 
 
+def deliveries_for_tenant(tenant_id: uuid.UUID):
+    return (
+        select(Delivery)
+        .join(Event, Event.id == Delivery.event_id)
+        .where(Event.tenant_id == tenant_id)
+    )
+
+
 @router.get("", response_model=list[DeliveryOut])
 async def list_deliveries(
     delivery_status: Literal["pending", "delivered", "dead"] | None = Query(default=None, alias="status"),
@@ -21,13 +29,7 @@ async def list_deliveries(
     tenant: Tenant = Depends(get_current_tenant),
     db: AsyncSession = Depends(get_db),
 ):
-    stmt = (
-        select(Delivery)
-        .join(Event, Event.id == Delivery.event_id)
-        .where(Event.tenant_id == tenant.id)
-        .order_by(Delivery.created_at.desc())
-        .limit(limit)
-    )
+    stmt = deliveries_for_tenant(tenant.id).order_by(Delivery.created_at.desc()).limit(limit)
     if delivery_status is not None:
         stmt = stmt.where(Delivery.status == delivery_status)
     if endpoint_id is not None:
@@ -44,9 +46,7 @@ async def get_delivery(
     db: AsyncSession = Depends(get_db),
 ):
     result = await db.execute(
-        select(Delivery)
-        .join(Event, Event.id == Delivery.event_id)
-        .where(Delivery.id == delivery_id, Event.tenant_id == tenant.id)
+        deliveries_for_tenant(tenant.id).where(Delivery.id == delivery_id)
     )
     delivery = result.scalar_one_or_none()
     if delivery is None:
@@ -68,9 +68,8 @@ async def replay_delivery(
     db: AsyncSession = Depends(get_db),
 ):
     result = await db.execute(
-        select(Delivery)
-        .join(Event, Event.id == Delivery.event_id)
-        .where(Delivery.id == delivery_id, Event.tenant_id == tenant.id)
+        deliveries_for_tenant(tenant.id)
+        .where(Delivery.id == delivery_id)
         .with_for_update(of=Delivery)
     )
     delivery = result.scalar_one_or_none()

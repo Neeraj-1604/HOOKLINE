@@ -23,13 +23,14 @@ export async function processBatch(limit, leaseMs = DEFAULT_LEASE_MS) {
   );
   if (deliveries.length === 0) return 0;
 
-  const results = await Promise.all(deliveries.map(sendWebhook));
-
-  await withTransaction(async (client) => {
-    for (const [i, delivery] of deliveries.entries()) {
-      await saveResult(client, delivery, results[i]);
-    }
-  });
+  const results = await Promise.allSettled(
+    deliveries.map(async (delivery) => {
+      const result = await sendWebhook(delivery);
+      await withTransaction((client) => saveResult(client, delivery, result));
+    })
+  );
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure) throw failure.reason;
 
   return deliveries.length;
 }

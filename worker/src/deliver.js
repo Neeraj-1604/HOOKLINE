@@ -54,45 +54,44 @@ export async function saveResult(
   } = {}
 ) {
   const attemptNumber = delivery.attempts_count + 1;
-
-  await client.query(
-    `INSERT INTO delivery_attempts
-       (delivery_id, attempt_number, response_status, error, duration_ms)
-     VALUES ($1, $2, $3, $4, $5)`,
-    [delivery.id, attemptNumber, result.status, result.error, result.durationMs]
-  );
-
-  let updated;
-  if (result.error === null) {
-    updated = await client.query(
-      `UPDATE deliveries
-       SET status = 'delivered', attempts_count = $2, locked_until = NULL
-       WHERE id = $1 AND status = 'pending' AND locked_until = $3::timestamptz`,
-      [delivery.id, attemptNumber, delivery.locked_until]
-    );
+  const succeeded = result.error === null;
+  let status = "pending";
+  let delayMs = null;
+  if (succeeded) {
+    status = "delivered";
   } else if (attemptNumber >= maxAttempts) {
-    updated = await client.query(
-      `UPDATE deliveries
-       SET status = 'dead', attempts_count = $2, locked_until = NULL
-       WHERE id = $1 AND status = 'pending' AND locked_until = $3::timestamptz`,
-      [delivery.id, attemptNumber, delivery.locked_until]
-    );
+    status = "dead";
   } else {
-    const delayMs = computeBackoffMs(attemptNumber);
-    updated = await client.query(
-      `UPDATE deliveries
-       SET attempts_count = $2,
-           next_attempt_at = now() + ($3::int * interval '1 millisecond'),
-           locked_until = NULL
-       WHERE id = $1 AND status = 'pending' AND locked_until = $4::timestamptz`,
-      [delivery.id, attemptNumber, delayMs, delivery.locked_until]
-    );
+    delayMs = computeBackoffMs(attemptNumber);
   }
 
-  // Only update the endpoint circuit breaker if this worker still owned the lease.
-  if (updated.rowCount === 0) return;
+  const recorded = await client.query(
+    `WITH updated AS (
+       UPDATE deliveries
+       SET status = $4,
+           attempts_count = $3,
+           next_attempt_at = COALESCE(now() + ($5::int * interval '1 millisecond'), next_attempt_at),
+           locked_until = NULL
+       WHERE id = $1 AND status = 'pending' AND locked_until = $2::timestamptz
+       RETURNING id, attempts_count
+     )
+     INSERT INTO delivery_attempts
+       (delivery_id, attempt_number, response_status, error, duration_ms)
+     SELECT id, attempts_count, $6, $7, $8 FROM updated`,
+    [
+      delivery.id,
+      delivery.locked_until,
+      attemptNumber,
+      status,
+      delayMs,
+      result.status,
+      result.error,
+      result.durationMs,
+    ]
+  );
+  if (recorded.rowCount === 0) return;
 
-  if (result.error === null) {
+  if (succeeded) {
     await client.query(
       `UPDATE endpoints
        SET circuit_state = 'closed',

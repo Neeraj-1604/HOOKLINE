@@ -86,6 +86,31 @@ test("four workers together send each webhook once", async () => {
   assert.ok(rows.every((row) => row.status === "delivered" && row.attempts_count === 1));
 });
 
+test("a failed result write does not roll back other deliveries in the batch", async () => {
+  await createDeliveries(2);
+  const { rows: [delivery] } = await pool.query("SELECT id FROM deliveries LIMIT 1");
+  await pool.query("UPDATE deliveries SET attempts_count = 1 WHERE id = $1", [delivery.id]);
+  await pool.query(
+    "ALTER TABLE delivery_attempts ADD CONSTRAINT only_first_attempt CHECK (attempt_number = 1)"
+  );
+
+  try {
+    await assert.rejects(processBatch(2), { code: "23514" });
+  } finally {
+    await pool.query("ALTER TABLE delivery_attempts DROP CONSTRAINT only_first_attempt");
+  }
+
+  const { rows } = await pool.query(
+    "SELECT status, attempts_count, locked_until IS NULL AS unlocked FROM deliveries ORDER BY status"
+  );
+  assert.deepEqual(rows, [
+    { status: "delivered", attempts_count: 1, unlocked: true },
+    { status: "pending", attempts_count: 1, unlocked: false },
+  ]);
+  const attempts = await pool.query("SELECT attempt_number FROM delivery_attempts");
+  assert.deepEqual(attempts.rows, [{ attempt_number: 1 }]);
+});
+
 test("a failed delivery stays pending and is tried later", async () => {
   await createDeliveries(1);
   replyStatus = 500;
@@ -149,6 +174,8 @@ test("stale worker cannot overwrite a row reclaimed by another worker", async ()
     [fresh.id]
   );
   assert.deepEqual(rows, [{ status: "pending", attempts_count: 0, locked_until: fresh.locked_until }]);
+  const attempts = await pool.query("SELECT id FROM delivery_attempts WHERE delivery_id = $1", [fresh.id]);
+  assert.equal(attempts.rowCount, 0);
 });
 
 test("computeBackoffMs doubles up to the cap and applies equal jitter", () => {
